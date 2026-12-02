@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"fmt"
@@ -13,7 +13,7 @@ const bannerASCII = `
   ██████╔╝██║ ╚████║██║  ██║██║  ██║███████╗
   ╚═════╝ ╚═╝  ╚═══╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝`
 
-func printBanner() {
+func PrintBanner() {
 	lines := strings.Split(bannerASCII, "\n")
 	colors := []string{
 		ColorGreen,
@@ -30,5 +30,5 @@ func printBanner() {
 	}
 
 	fmt.Printf("%s  %sFast Technology Fingerprinting & CVE Discovery Engine%s\n", ColorSubtext, ColorBold, ColorReset)
-	fmt.Printf("%s  %sVersion: %sv2.2.6 %s│%s Created by %sT-Onix%s\n\n", ColorSubtext, ColorBlue, ColorGreen, ColorBlue, ColorSubtext, ColorMauve+ColorBold, ColorReset)
+	fmt.Printf("%s  %sVersion: %sv2.3.6 %s│%s Created by %sT-Onix%s\n\n", ColorSubtext, ColorBlue, ColorGreen, ColorBlue, ColorSubtext, ColorMauve+ColorBold, ColorReset)
 }

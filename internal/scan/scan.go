@@ -1,4 +1,4 @@
-package main
+package scan
 
 import (
 	"bytes"
@@ -7,8 +7,10 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,7 +26,11 @@ import (
 )
 
 const (
-	maxTargetBodyBytes      = 4 << 20
+	maxTargetBodyBytes  = 4 << 20
+	maxVersionHintBytes = 512 << 10
+	// targetFetchTimeout bounds every request a single target can spend,
+	// including the https/http fallback and any retries.
+	targetFetchTimeout      = 10 * time.Second
 	maxCVEResponseBytes     = 32 << 20
 	maxCVECacheEntries      = 4096
 	persistentNVDCacheTTL   = 15 * time.Minute
@@ -52,6 +58,15 @@ type TechResult struct {
 	CVEs      []CVEInfo `json:"cves,omitempty"`
 	CVEStatus string    `json:"cve_status,omitempty"`
 	CVEError  string    `json:"cve_error,omitempty"`
+}
+
+// TargetReport carries either technology findings or the reason a target
+// produced none, so a failed or empty scan is never silently dropped.
+type TargetReport struct {
+	URL     string
+	Results []TechResult
+	Status  string
+	Detail  string
 }
 
 // circlRecord covers both the legacy CVE-Search fields and the newer CVE 5 /
@@ -93,6 +108,16 @@ type cpeConfig struct {
 }
 
 var (
+	// RetryCount, VulnOnly, and SpecificCVEs hold the operator's CLI decisions
+	// and are read by the scan engine while workers run.
+	RetryCount   int
+	VulnOnly     bool
+	SpecificCVEs map[string]struct{}
+
+	// SeverityFilter limits results to the requested severity levels. Empty
+	// means every severity is reported.
+	SeverityFilter map[string]struct{}
+
 	httpClient       *http.Client // short timeout for target fingerprinting
 	cveHTTPClient    *http.Client // CIRCL/NVD client with bounded headers and total timeout
 	osvHTTPClient    *http.Client // OSV needs a longer header deadline; it must not inherit CIRCL's timeout
@@ -181,7 +206,7 @@ type nvdThrottleDiskState struct {
 	CooldownUntil time.Time `json:"cooldown_until,omitempty"`
 }
 
-func initScanner(insecureTLS bool) error {
+func InitScanner(insecureTLS bool) error {
 	loadNVDThrottleState()
 	loadCIRCLThrottleState()
 	var transport *http.Transport
@@ -242,15 +267,15 @@ func initScanner(insecureTLS bool) error {
 	return err
 }
 
-func processManualTech(rawInput string) {
+func ProcessManualTech(rawInput string) (TechResult, bool) {
 	rawInput = strings.TrimSpace(rawInput)
 	if rawInput == "" {
-		return
+		return TechResult{}, false
 	}
 
 	tech := parseTechVersion(rawInput)
 	if tech.Name == "" {
-		return
+		return TechResult{}, false
 	}
 
 	res := TechResult{Tech: tech}
@@ -259,41 +284,40 @@ func processManualTech(rawInput string) {
 	} else {
 		res.CVEs, res.CVEStatus, res.CVEError = lookupVulnerabilitiesDetailed(tech.Name, tech.Version)
 	}
-	if vulnOnly && len(res.CVEs) == 0 {
-		return
-	}
-
-	renderTargetCard(fmt.Sprintf("MANUAL LOOKUP [%s]", rawInput), []TechResult{res})
+	return res, true
 }
 
-func processTarget(rawTarget string) {
-	// Count the target as finished on every exit path, including failures and
-	// filtered results, so the status bar tracks the queue rather than matches.
-	defer func() {
-		if scanProgress != nil {
-			scanProgress.complete()
-		}
-	}()
-
-	resp, finalURL := fetchTargetSmart(rawTarget)
-	if resp == nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.Request != nil && resp.Request.URL != nil {
-		finalURL = resp.Request.URL.String()
-	}
-
-	// A response body can be arbitrarily large, but fingerprinting only needs the
-	// start, so cap the read to keep memory bounded.
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxTargetBodyBytes))
+func ProcessTarget(rawTarget string) TargetReport {
+	page, err := fetchPage(rawTarget)
 	if err != nil {
-		return
+		if VulnOnly {
+			return TargetReport{}
+		}
+		status := "unreachable"
+		if strings.Contains(err.Error(), "reading response body") {
+			status = "read_error"
+		}
+		return TargetReport{
+			URL:    strings.TrimSpace(rawTarget),
+			Status: status,
+			Detail: compactNVDDetail(err.Error(), 300),
+		}
 	}
 
-	fingerprints := wappalyzerClient.Fingerprint(resp.Header, bodyBytes)
+	fingerprints := wappalyzerClient.Fingerprint(page.header, page.body)
 	if len(fingerprints) == 0 {
-		return
+		if VulnOnly {
+			return TargetReport{}
+		}
+		detail := fmt.Sprintf("HTTP %d response received", page.statusCode)
+		if page.statusCode == 0 {
+			detail = "Response received"
+		}
+		return TargetReport{
+			URL:    page.finalURL,
+			Status: "no_technologies",
+			Detail: detail + ", but no known technologies matched",
+		}
 	}
 
 	techNames := make([]string, 0, len(fingerprints))
@@ -302,78 +326,185 @@ func processTarget(rawTarget string) {
 	}
 	sort.Strings(techNames) // stable order in the output
 
-	results := make([]TechResult, 0, len(techNames))
-	hasCVE := false
+	techs := make([]TechMatch, 0, len(techNames))
 	for _, techRaw := range techNames {
-		tech := parseTechVersion(techRaw)
-		res := TechResult{Tech: tech}
-		if tech.Version == "" {
-			res.CVEStatus = "version_unknown"
-		} else {
-			res.CVEs, res.CVEStatus, res.CVEError = lookupVulnerabilitiesDetailed(tech.Name, tech.Version)
-		}
+		techs = append(techs, parseTechVersion(techRaw))
+	}
+	enrichTechVersions(page.header, page.body, techs)
+
+	results := lookupTechResults(techs)
+	hasCVE := false
+	for _, res := range results {
 		if len(res.CVEs) > 0 {
 			hasCVE = true
-		}
-		if !vulnOnly || len(res.CVEs) > 0 {
-			results = append(results, res)
+			break
 		}
 	}
 
-	if vulnOnly && !hasCVE {
-		return
+	if VulnOnly {
+		if !hasCVE {
+			return TargetReport{URL: page.finalURL}
+		}
+		filtered := results[:0]
+		for _, res := range results {
+			if len(res.CVEs) > 0 {
+				filtered = append(filtered, res)
+			}
+		}
+		results = filtered
 	}
-	if len(results) > 0 {
-		renderTargetCard(finalURL, results)
-	}
+	return TargetReport{URL: page.finalURL, Results: results}
 }
 
-func fetchTargetSmart(rawTarget string) (*http.Response, string) {
+// lookupTechResults resolves every technology concurrently while keeping the
+// sorted output order. CVE lookups are network-bound, so running them in
+// parallel removes the per-technology stall without changing the result.
+func lookupTechResults(techs []TechMatch) []TechResult {
+	results := make([]TechResult, len(techs))
+	if len(techs) == 0 {
+		return results
+	}
+
+	const perTargetLookups = 4
+	slots := make(chan struct{}, perTargetLookups)
+	var wg sync.WaitGroup
+	for i, tech := range techs {
+		results[i] = TechResult{Tech: tech}
+		if tech.Version == "" {
+			results[i].CVEStatus = "version_unknown"
+			continue
+		}
+		wg.Add(1)
+		slots <- struct{}{}
+		go func(index int, tech TechMatch) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			results[index].CVEs, results[index].CVEStatus, results[index].CVEError = lookupVulnerabilitiesDetailed(tech.Name, tech.Version)
+		}(i, tech)
+	}
+	wg.Wait()
+	return results
+}
+
+type fetchedPage struct {
+	finalURL   string
+	header     http.Header
+	body       []byte
+	statusCode int
+}
+
+func fetchPage(rawTarget string) (*fetchedPage, error) {
 	rawTarget = strings.TrimSpace(rawTarget)
 	if rawTarget == "" {
-		return nil, ""
+		return nil, errors.New("empty target")
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), targetFetchTimeout)
+	defer cancel()
 
 	lower := strings.ToLower(rawTarget)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		resp := doRequestWithRetry(rawTarget)
-		if resp == nil {
-			return nil, ""
+		return fetchWithRetry(ctx, rawTarget)
+	}
+
+	// Probe both schemes at once and keep the first usable response. This halves
+	// the worst case for dead hosts and still reaches http-only servers quickly.
+	type fetchResult struct {
+		page   *fetchedPage
+		err    error
+		scheme string
+	}
+	results := make(chan fetchResult, 2)
+	for _, scheme := range []string{"https", "http"} {
+		scheme := scheme
+		go func() {
+			page, err := fetchWithRetry(ctx, scheme+"://"+rawTarget)
+			results <- fetchResult{page: page, err: err, scheme: scheme}
+		}()
+	}
+
+	var failures []string
+	for i := 0; i < 2; i++ {
+		result := <-results
+		if result.err == nil {
+			return result.page, nil
 		}
-		return resp, rawTarget
+		failures = append(failures, result.scheme+": "+result.err.Error())
 	}
-
-	httpsURL := "https://" + rawTarget
-	if resp := doRequestWithRetry(httpsURL); resp != nil {
-		return resp, httpsURL
-	}
-
-	httpURL := "http://" + rawTarget
-	if resp := doRequestWithRetry(httpURL); resp != nil {
-		return resp, httpURL
-	}
-	return nil, ""
+	return nil, fmt.Errorf("%s", strings.Join(failures, "; "))
 }
 
-func doRequestWithRetry(targetURL string) *http.Response {
-	attempts := retryCount + 1
+func fetchWithRetry(ctx context.Context, targetURL string) (*fetchedPage, error) {
+	attempts := RetryCount + 1
+	var lastErr error
 	for i := 0; i < attempts; i++ {
-		req, err := http.NewRequest(http.MethodGet, targetURL, nil)
-		if err != nil {
-			return nil
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SNARE/1.6.5; +https://github.com/t-onix/snare)")
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-
-		resp, err := httpClient.Do(req)
+		page, err := fetchOnce(ctx, targetURL)
 		if err == nil {
-			return resp
+			return page, nil
 		}
-		if i < attempts-1 {
-			time.Sleep(time.Duration(i+1) * 200 * time.Millisecond)
+		lastErr = err
+		if ctx.Err() != nil || !retryableFetchError(err) || i == attempts-1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, lastErr
+		case <-time.After(time.Duration(i+1) * 150 * time.Millisecond):
 		}
 	}
-	return nil
+	return nil, lastErr
+}
+
+func fetchOnce(ctx context.Context, targetURL string) (*fetchedPage, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SNARE/1.6.5; +https://github.com/t-onix/snare)")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	finalURL := targetURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	// A response body can be arbitrarily large, but fingerprinting only needs the
+	// start, so cap the read to keep memory bounded.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTargetBodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("reading response body: %w", err)
+	}
+	return &fetchedPage{
+		finalURL:   finalURL,
+		header:     resp.Header,
+		body:       body,
+		statusCode: resp.StatusCode,
+	}, nil
+}
+
+// retryableFetchError skips permanent failures (DNS, certificate, context
+// expiry) so a bad target does not burn the whole retry budget.
+func retryableFetchError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		detail := strings.ToLower(urlErr.Err.Error())
+		if strings.Contains(detail, "certificate") || strings.Contains(detail, "x509") {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveVulnerabilities is the result-only helper. The CLI uses the detailed
@@ -388,7 +519,7 @@ func lookupVulnerabilities(techName, version string) ([]CVEInfo, string) {
 	return cves, status
 }
 
-func parseSpecificCVEFilter(raw string) (map[string]struct{}, error) {
+func ParseSpecificCVEFilter(raw string) (map[string]struct{}, error) {
 	parts := strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
 	})
@@ -415,12 +546,54 @@ func parseSpecificCVEFilter(raw string) (map[string]struct{}, error) {
 	return out, nil
 }
 
-func matchesSpecificCVEFilter(cveID string) bool {
-	if len(specificCVESet) == 0 {
+func MatchesSpecificCVEFilter(cveID string) bool {
+	if len(SpecificCVEs) == 0 {
 		return true
 	}
 	id := strings.ToUpper(strings.TrimSpace(cveID))
-	_, ok := specificCVESet[id]
+	_, ok := SpecificCVEs[id]
+	return ok
+}
+
+// ParseSeverityFilter validates a comma/space separated severity list such as
+// "critical,high" and returns it keyed by upper-case severity name.
+func ParseSeverityFilter(raw string) (map[string]struct{}, error) {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
+	})
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("no severities provided")
+	}
+	valid := map[string]struct{}{
+		"CRITICAL": {},
+		"HIGH":     {},
+		"MEDIUM":   {},
+		"LOW":      {},
+	}
+	out := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		severity := strings.ToUpper(strings.TrimSpace(p))
+		if severity == "" {
+			continue
+		}
+		if _, ok := valid[severity]; !ok {
+			return nil, fmt.Errorf("invalid severity %q (expected critical, high, medium, or low)", p)
+		}
+		out[severity] = struct{}{}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no valid severities provided")
+	}
+	return out, nil
+}
+
+// MatchesSeverityFilter reports whether a CVE's severity passes the active -sv
+// filter. An empty filter accepts every severity.
+func MatchesSeverityFilter(severity string) bool {
+	if len(SeverityFilter) == 0 {
+		return true
+	}
+	_, ok := SeverityFilter[strings.ToUpper(strings.TrimSpace(severity))]
 	return ok
 }
 
@@ -462,7 +635,10 @@ func lookupVulnerabilitiesDetailed(techName, version string) ([]CVEInfo, string,
 	seen := make(map[string]struct{})
 	appendCVE := func(cve CVEInfo) {
 		id := strings.ToUpper(strings.TrimSpace(cve.ID))
-		if id == "" || !matchesSpecificCVEFilter(id) {
+		if id == "" || !MatchesSpecificCVEFilter(id) {
+			return
+		}
+		if !MatchesSeverityFilter(cve.Severity) {
 			return
 		}
 		if _, exists := seen[id]; exists {
@@ -474,7 +650,7 @@ func lookupVulnerabilitiesDetailed(techName, version string) ([]CVEInfo, string,
 	}
 	for _, record := range circl.records {
 		id := canonicalCVEID(record)
-		if id == "" || !matchesSpecificCVEFilter(id) || isRejectedCVERecord(record) || !recordAffectsVersion(record, vendor, product, cleanVersion) {
+		if id == "" || !MatchesSpecificCVEFilter(id) || isRejectedCVERecord(record) || !recordAffectsVersion(record, vendor, product, cleanVersion) {
 			continue
 		}
 		cvss := extractCVSS(record.CVSS)
@@ -539,7 +715,7 @@ func lookupVulnerabilitiesDetailed(techName, version string) ([]CVEInfo, string,
 	usedFallback := false
 	for _, cve := range offlineFallbackCVEs(vendor, product, cleanVersion) {
 		id := strings.ToUpper(strings.TrimSpace(cve.ID))
-		if !matchesSpecificCVEFilter(id) {
+		if !MatchesSpecificCVEFilter(id) {
 			continue
 		}
 		if _, exists := seen[id]; exists {
@@ -694,7 +870,7 @@ func queryOSVPackage(name, ecosystem, version string) ([]CVEInfo, error) {
 	req.Header.Set("User-Agent", "SNARE/1.6.6 (+https://github.com/t-onix/snare)")
 	client := osvHTTPClient
 	if client == nil {
-		// Tests may build the scanner without initScanner, so fall back to the
+		// Tests may build the scanner without InitScanner, so fall back to the
 		// CVE client; production always sets osvHTTPClient.
 		client = cveHTTPClient
 	}
@@ -2070,6 +2246,185 @@ func parseTechVersion(raw string) TechMatch {
 		}
 	}
 	return TechMatch{Name: strings.TrimSpace(raw)}
+}
+
+type versionHint struct {
+	tech   string
+	header string
+	re     *regexp.Regexp
+}
+
+var headerVersionHints = []versionHint{
+	{tech: "php", header: "X-Powered-By", re: regexp.MustCompile(`(?i)PHP/(\d+(?:\.\d+){0,3})`)},
+	{tech: "aspnet", header: "X-AspNet-Version", re: regexp.MustCompile(`(?i)^\s*(\d+(?:\.\d+){0,3})\s*$`)},
+	{tech: "aspnetmvc", header: "X-AspNetMvc-Version", re: regexp.MustCompile(`(?i)^\s*(\d+(?:\.\d+){0,3})\s*$`)},
+	{tech: "nginx", header: "Server", re: regexp.MustCompile(`(?i)\bnginx/(\d+(?:\.\d+){0,3})`)},
+	{tech: "apache", header: "Server", re: regexp.MustCompile(`(?i)\bApache/(\d+(?:\.\d+){0,3})`)},
+	{tech: "iis", header: "Server", re: regexp.MustCompile(`(?i)Microsoft-IIS/(\d+(?:\.\d+){0,3})`)},
+	{tech: "openresty", header: "Server", re: regexp.MustCompile(`(?i)\bopenresty/(\d+(?:\.\d+){0,3})`)},
+	{tech: "caddy", header: "Server", re: regexp.MustCompile(`(?i)\bCaddy/(\d+(?:\.\d+){0,3})`)},
+	{tech: "litespeed", header: "Server", re: regexp.MustCompile(`(?i)\bLiteSpeed/(\d+(?:\.\d+){0,3})`)},
+	{tech: "wordpress", header: "X-Generator", re: regexp.MustCompile(`(?i)WordPress\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "drupal", header: "X-Generator", re: regexp.MustCompile(`(?i)Drupal\s+(\d+(?:\.\d+){0,3})`)},
+	{tech: "joomla", header: "X-Generator", re: regexp.MustCompile(`(?i)Joomla!?\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "ghost", header: "X-Generator", re: regexp.MustCompile(`(?i)Ghost\s+(\d+(?:\.\d+){1,3})`)},
+}
+
+// Version hints cover the common places wappalyzer leaves empty: generator
+// metadata and versioned asset filenames. Matching is local and only reads the
+// already-fetched page, so it adds no requests.
+var bodyVersionHints = []versionHint{
+	{tech: "wordpress", re: regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*WordPress\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "wordpress", re: regexp.MustCompile(`(?i)/wp-includes/[^"'\s>]+[?&]ver=(\d+(?:\.\d+){1,3})`)},
+	{tech: "drupal", re: regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*Drupal\s+(\d+(?:\.\d+){0,3})`)},
+	{tech: "joomla", re: regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*Joomla!?\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "ghost", re: regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*Ghost\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "hugo", re: regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*Hugo\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "typo3", re: regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*TYPO3\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "prestashop", re: regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*PrestaShop\s+(\d+(?:\.\d+){1,3})`)},
+	{tech: "jquery", re: regexp.MustCompile(`(?i)jquery[-./@](?:v)?(\d+\.\d+(?:\.\d+){0,2})(?:[./"'?&\s-]|$)`)},
+	{tech: "jquery", re: regexp.MustCompile(`(?i)jquery(?:\.min)?\.js[^"']{0,80}[?&]ver=(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "bootstrap", re: regexp.MustCompile(`(?i)bootstrap[-./@](?:v)?(\d+\.\d+(?:\.\d+){0,2})(?:[./"'?&\s-]|$)`)},
+	{tech: "bootstrap", re: regexp.MustCompile(`(?i)bootstrap(?:\.min)?\.(?:css|js)[^"']{0,80}[?&]v(?:er)?=(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "fontawesome", re: regexp.MustCompile(`(?i)font-?awesome(?:-free)?[-./@](?:v)?(\d+\.\d+(?:\.\d+){0,2})(?:[./"'?&\s-]|$)`)},
+	{tech: "vue", re: regexp.MustCompile(`(?i)\bvue@(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "vue", re: regexp.MustCompile(`(?i)\bvue[-./](\d+\.\d+(?:\.\d+){0,2})(?:[./"'?&\s-]|$)`)},
+	{tech: "vue", re: regexp.MustCompile(`(?i)vue(?:\.runtime)?(?:\.global)?(?:\.min)?\.js[^"']{0,80}[?&]v(?:er)?=(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "angular", re: regexp.MustCompile(`(?i)@angular/core@(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "angularjs", re: regexp.MustCompile(`(?i)angular(?:\.min)?\.js[^"']{0,80}[?&]v=(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "angularjs", re: regexp.MustCompile(`(?i)angular[/-](\d+\.\d+(?:\.\d+){0,2})[/-]angular`)},
+	{tech: "react", re: regexp.MustCompile(`(?i)\breact(?:-dom)?@(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "nextjs", re: regexp.MustCompile(`(?i)\bnext@(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "nuxt", re: regexp.MustCompile(`(?i)\bnuxt@(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "gatsby", re: regexp.MustCompile(`(?i)\bgatsby@(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "svelte", re: regexp.MustCompile(`(?i)\bsvelte@(\d+\.\d+(?:\.\d+){0,2})`)},
+	{tech: "laravel", re: regexp.MustCompile(`(?i)\blaravel[/@ -](?:v)?(\d+\.\d+(?:\.\d+){0,2})(?:[./"'?&\s-]|$)`)},
+	{tech: "django", re: regexp.MustCompile(`(?i)\bdjango[/@ -](?:v)?(\d+\.\d+(?:\.\d+){0,2})(?:[./"'?&\s-]|$)`)},
+	{tech: "magento", re: regexp.MustCompile(`(?i)\bmagento[/@ -](?:v)?(\d+\.\d+(?:\.\d+){0,2})(?:[./"'?&\s-]|$)`)},
+}
+
+// versionTechKey collapses wappalyzer labels (Next.js, Vue.js, Font Awesome)
+// onto the names used by the version hint tables.
+func versionTechKey(name string) string {
+	key := strings.ToLower(strings.TrimSpace(name))
+	key = strings.NewReplacer(" ", "", ".", "", "-", "", "_", "").Replace(key)
+	switch key {
+	case "nginx", "nginxwebserver":
+		return "nginx"
+	case "apache", "httpd", "apachehttpserver", "apachehttpd", "apachehttpserverhttpd":
+		return "apache"
+	case "iis", "microsoftiis":
+		return "iis"
+	case "openresty":
+		return "openresty"
+	case "caddy":
+		return "caddy"
+	case "litespeed", "litespeedwebserver":
+		return "litespeed"
+	case "php", "phpfpm", "phpfastcgi":
+		return "php"
+	case "wordpress":
+		return "wordpress"
+	case "drupal":
+		return "drupal"
+	case "joomla":
+		return "joomla"
+	case "ghost":
+		return "ghost"
+	case "jquery":
+		return "jquery"
+	case "bootstrap", "twitterbootstrap":
+		return "bootstrap"
+	case "vue", "vuejs":
+		return "vue"
+	case "angular":
+		return "angular"
+	case "angularjs":
+		return "angularjs"
+	case "react":
+		return "react"
+	case "next", "nextjs":
+		return "nextjs"
+	case "nuxt", "nuxtjs":
+		return "nuxt"
+	case "fontawesome":
+		return "fontawesome"
+	case "aspnet":
+		return "aspnet"
+	case "aspnetmvc":
+		return "aspnetmvc"
+	case "laravel":
+		return "laravel"
+	case "django":
+		return "django"
+	case "magento":
+		return "magento"
+	case "prestashop":
+		return "prestashop"
+	case "typo3":
+		return "typo3"
+	case "hugo":
+		return "hugo"
+	case "gatsby":
+		return "gatsby"
+	case "svelte":
+		return "svelte"
+	}
+	return ""
+}
+
+func enrichTechVersions(header http.Header, body []byte, techs []TechMatch) {
+	wanted := make(map[string]struct{}, len(techs))
+	for _, tech := range techs {
+		if tech.Version != "" {
+			continue
+		}
+		if key := versionTechKey(tech.Name); key != "" {
+			wanted[key] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return
+	}
+
+	hints := make(map[string]string, len(wanted))
+	for _, hint := range headerVersionHints {
+		if _, ok := wanted[hint.tech]; !ok || hints[hint.tech] != "" {
+			continue
+		}
+		value := header.Get(hint.header)
+		if value == "" {
+			continue
+		}
+		if match := hint.re.FindStringSubmatch(value); len(match) > 1 {
+			hints[hint.tech] = cleanVersionString(match[1])
+		}
+	}
+
+	if len(hints) < len(wanted) {
+		sample := body
+		if len(sample) > maxVersionHintBytes {
+			sample = sample[:maxVersionHintBytes]
+		}
+		for _, hint := range bodyVersionHints {
+			if len(hints) == len(wanted) {
+				break
+			}
+			if _, ok := wanted[hint.tech]; !ok || hints[hint.tech] != "" {
+				continue
+			}
+			if match := hint.re.FindSubmatch(sample); len(match) > 1 {
+				hints[hint.tech] = cleanVersionString(string(match[1]))
+			}
+		}
+	}
+
+	for i := range techs {
+		if techs[i].Version != "" {
+			continue
+		}
+		techs[i].Version = hints[versionTechKey(techs[i].Name)]
+	}
 }
 
 func stringMapValue(values map[string]any, key string) string {

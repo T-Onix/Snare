@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"fmt"
@@ -16,50 +16,50 @@ const progressUpdateInterval = 100 * time.Millisecond
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// scanProgress is the active scan's tracker. Workers report completions here;
+// ScanProgress is the active scan's tracker. Workers report completions here;
 // it stays nil for JSON/manual runs where no bar is shown.
-var scanProgress *progressTracker
+var ScanProgress *ProgressTracker
 
-// scanBar is the active bar, used by the card renderer to clear the live line
+// ScanBar is the active bar, used by the card renderer to clear the live line
 // before printing so the two never collide.
-var scanBar *progressBar
+var ScanBar *ProgressBar
 
-// progressTracker owns the live counters for a bulk scan. The producer records
+// ProgressTracker owns the live counters for a bulk scan. The producer records
 // unique targets as it discovers them; each worker records a completion.
 // Values are atomic because the producer, workers, and renderer run in
 // different goroutines.
-type progressTracker struct {
+type ProgressTracker struct {
 	completed   atomic.Int64
 	discovered  atomic.Int64
 	producerEnd atomic.Bool
 }
 
-func (p *progressTracker) addTarget() {
+func (p *ProgressTracker) AddTarget() {
 	p.discovered.Add(1)
 }
 
-func (p *progressTracker) complete() {
+func (p *ProgressTracker) Complete() {
 	p.completed.Add(1)
 }
 
-func (p *progressTracker) producerFinished() {
+func (p *ProgressTracker) ProducerFinished() {
 	p.producerEnd.Store(true)
 }
 
 // snapshot returns completed, total, and whether the final total is known.
 // The bar only calls this with a non-nil tracker.
-func (p *progressTracker) snapshot() (done, total int64, producerDone bool) {
+func (p *ProgressTracker) snapshot() (done, total int64, producerDone bool) {
 	done = p.completed.Load()
 	total = p.discovered.Load()
 	producerDone = p.producerEnd.Load()
 	return
 }
 
-// progressBar renders a single status line and redraws it in place until stop.
+// ProgressBar renders a single status line and redraws it in place until stop.
 // It is deliberately quiet: one line, one spinner, one bar, no colour beyond
 // the palette already used by the rest of the tool.
-type progressBar struct {
-	tracker *progressTracker
+type ProgressBar struct {
+	tracker *ProgressTracker
 	stop    chan struct{}
 	stopped chan struct{}
 	animate bool
@@ -71,8 +71,8 @@ type progressBar struct {
 	shown  bool // whether a bar is currently on screen
 }
 
-func newProgressBar(tracker *progressTracker) *progressBar {
-	return &progressBar{
+func NewProgressBar(tracker *ProgressTracker) *ProgressBar {
+	return &ProgressBar{
 		tracker: tracker,
 		stop:    make(chan struct{}),
 		stopped: make(chan struct{}),
@@ -81,7 +81,7 @@ func newProgressBar(tracker *progressTracker) *progressBar {
 	}
 }
 
-func (b *progressBar) start() {
+func (b *ProgressBar) Start() {
 	go func() {
 		defer close(b.stopped)
 		ticker := time.NewTicker(progressUpdateInterval)
@@ -102,7 +102,7 @@ func (b *progressBar) start() {
 	}()
 }
 
-func (b *progressBar) render(frame int, final bool) {
+func (b *ProgressBar) render(frame int, final bool) {
 	b.mu.Lock()
 	if b.paused && !final {
 		b.mu.Unlock()
@@ -135,7 +135,7 @@ func (b *progressBar) render(frame int, final bool) {
 
 // pauseForCard clears the live line and holds the renderer off while a result
 // card prints, so the bar never shares a row with the card's top border.
-func (b *progressBar) pauseForCard() {
+func (b *ProgressBar) PauseForCard() {
 	b.mu.Lock()
 	b.paused = true
 	wasShown := b.shown
@@ -149,13 +149,13 @@ func (b *progressBar) pauseForCard() {
 	}
 }
 
-func (b *progressBar) resumeAfterCard() {
+func (b *ProgressBar) ResumeAfterCard() {
 	b.mu.Lock()
 	b.paused = false
 	b.mu.Unlock()
 }
 
-func (b *progressBar) compose(done, total int64, finished bool, frame int) string {
+func (b *ProgressBar) compose(done, total int64, finished bool, frame int) string {
 	percent := 0
 	if total > 0 {
 		percent = int(done * 100 / total)
@@ -195,7 +195,7 @@ func (b *progressBar) compose(done, total int64, finished bool, frame int) strin
 	return truncateANSI(text, b.width)
 }
 
-func (b *progressBar) stopBar() {
+func (b *ProgressBar) StopBar() {
 	b.once.Do(func() {
 		close(b.stop)
 		<-b.stopped
@@ -205,7 +205,7 @@ func (b *progressBar) stopBar() {
 // progressEnabled reports whether a live bar makes sense for this run. Piped
 // output and JSON mode must stay machine-readable, and a single manual lookup
 // has no queue to measure.
-func progressEnabled(jsonMode bool, manual bool) bool {
+func ProgressEnabled(jsonMode bool, manual bool) bool {
 	if jsonMode || manual {
 		return false
 	}

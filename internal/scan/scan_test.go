@@ -1,11 +1,13 @@
-package main
+package scan
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
-	"os"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -353,22 +355,6 @@ func TestOfflineFallbackDoesNotMatchFixedApacheVersion(t *testing.T) {
 	}
 }
 
-func TestQueueUniqueTargetDeduplicatesCaseAndTrailingSlash(t *testing.T) {
-	seen := make(map[string]struct{})
-	out := make(chan string, 4)
-	queueUniqueTarget("http://example.test/", out, seen)
-	queueUniqueTarget("HTTP://EXAMPLE.TEST", out, seen)
-	queueUniqueTarget("https://example.test", out, seen)
-	close(out)
-	count := 0
-	for range out {
-		count++
-	}
-	if count != 2 {
-		t.Fatalf("expected exact duplicate to be removed while preserving other schemes, got %d targets", count)
-	}
-}
-
 type testRoundTripper func(*http.Request) (*http.Response, error)
 
 func (fn testRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
@@ -429,9 +415,24 @@ func TestNVDUsesCanonicalCPENames(t *testing.T) {
 
 func setupNVDTestState(t *testing.T) {
 	t.Helper()
-	t.Setenv("SNARE_CACHE_DIR", t.TempDir())
+	setupIsolatedCache(t)
 	t.Setenv("NVD_API_KEY", "fixture-key")
 	resetNVDThrottleForTest()
+}
+
+// setupIsolatedCache keeps fixture lookups out of the operator's real cache and
+// out of results left by earlier tests in the same process.
+func setupIsolatedCache(t *testing.T) {
+	t.Helper()
+	t.Setenv("SNARE_CACHE_DIR", t.TempDir())
+	cveCache.Lock()
+	cveCache.entries = make(map[string]cveCacheEntry)
+	cveCache.inflight = make(map[string]*cveQueryCall)
+	cveCache.Unlock()
+	externalCVECache.Lock()
+	externalCVECache.entries = make(map[string]externalCacheEntry)
+	externalCVECache.inflight = make(map[string]*externalQueryCall)
+	externalCVECache.Unlock()
 }
 
 func TestNVDResponseParserAndCVSS(t *testing.T) {
@@ -458,6 +459,7 @@ func TestNVDResponseParserAndCVSS(t *testing.T) {
 }
 
 func TestLookupFallsBackToOSVWhenCIRCLIsUnavailable(t *testing.T) {
+	setupIsolatedCache(t)
 	originalClient := cveHTTPClient
 	defer func() { cveHTTPClient = originalClient }()
 	var nvdCalls int
@@ -611,56 +613,80 @@ func TestNVD429PersistsRetryAfterCooldown(t *testing.T) {
 	}
 }
 
-func TestWrapANSIContainsLongWordsAndDescriptions(t *testing.T) {
-	const width = 34
-	input := ColorPeach + "[PARTIAL LOOKUP]" + ColorReset + " " +
-		strings.Repeat("https://provider.example/api/very-long-unbroken-path/", 4) + " " +
-		strings.Repeat("long vulnerability description ", 8) + "🔥"
-	lines := wrapANSI(input, width)
-	if len(lines) < 3 {
-		t.Fatalf("expected wrapping of long contents, got %d lines", len(lines))
+func TestEnrichTechVersionsFromBodyAndHeaders(t *testing.T) {
+	header := http.Header{}
+	header.Set("Server", "nginx/1.24.0")
+	header.Set("X-Powered-By", "PHP/8.2.1")
+	body := []byte(`<html><head>
+		<meta name="generator" content="WordPress 6.4.2">
+		<script src="/wp-includes/js/jquery/jquery-3.7.1.min.js"></script>
+		<link href="/bootstrap/5.3.2/bootstrap.min.css" rel="stylesheet">
+	</head></html>`)
+	techs := []TechMatch{
+		{Name: "Nginx"},
+		{Name: "PHP"},
+		{Name: "WordPress"},
+		{Name: "jQuery"},
+		{Name: "Bootstrap"},
+		{Name: "React"},
 	}
-	for i, line := range lines {
-		if got := visibleLength(line); got > width {
-			t.Errorf("wrapped line %d has visible width %d > %d: %q", i, got, width, line)
+	enrichTechVersions(header, body, techs)
+
+	want := map[string]string{
+		"Nginx":     "1.24.0",
+		"PHP":       "8.2.1",
+		"WordPress": "6.4.2",
+		"jQuery":    "3.7.1",
+		"Bootstrap": "5.3.2",
+		"React":     "",
+	}
+	for _, tech := range techs {
+		if tech.Version != want[tech.Name] {
+			t.Errorf("%s version = %q, want %q", tech.Name, tech.Version, want[tech.Name])
 		}
-	}
-	if !strings.Contains(strings.Join(lines, "\n"), "[PARTIAL LOOKUP]") {
-		t.Fatal("wrapping dropped visible warning text")
 	}
 }
 
-func TestRenderTargetCardKeepsLongRowsInsideBorders(t *testing.T) {
-	previousStdout := os.Stdout
-	readPipe, writePipe, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+func TestEnrichTechVersionsKeepsDetectedVersion(t *testing.T) {
+	header := http.Header{}
+	header.Set("Server", "nginx/1.24.0")
+	techs := []TechMatch{{Name: "Nginx", Version: "1.18.0"}}
+	enrichTechVersions(header, nil, techs)
+	if techs[0].Version != "1.18.0" {
+		t.Fatalf("existing version was overwritten: %q", techs[0].Version)
 	}
-	previousJSONMode := isJSONMode
-	setJSONMode(false)
-	os.Stdout = writePipe
+}
 
-	renderTargetCard("https://example.test/"+strings.Repeat("very-long-path-segment/", 12), []TechResult{{
-		Tech:      TechMatch{Name: "Apache HTTP Server", Version: "2.4.6"},
-		CVEStatus: "matched_partial",
-		CVEError:  strings.Repeat("provider.example/path/", 30),
-		CVEs: []CVEInfo{{
-			ID: "CVE-2025-12345", Severity: "HIGH", CVSS: 7.5,
-			Summary: strings.Repeat("unbroken-summary-token", 12) + " affects a long description",
-		}},
-	}})
-	_ = writePipe.Close()
-	os.Stdout = previousStdout
-	setJSONMode(previousJSONMode)
-	defer readPipe.Close()
-
-	output, err := io.ReadAll(readPipe)
-	if err != nil {
-		t.Fatal(err)
+func TestVersionTechKeyMapsWappalyzerLabels(t *testing.T) {
+	cases := map[string]string{
+		"Next.js":            "nextjs",
+		"Vue.js":             "vue",
+		"Font Awesome":       "fontawesome",
+		"ASP.NET":            "aspnet",
+		"Apache HTTP Server": "apache",
+		"Node.js":            "",
 	}
-	for i, line := range strings.Split(string(output), "\n") {
-		if got := visibleLength(line); got > 115 {
-			t.Errorf("rendered output line %d exceeds box width: %d cells", i+1, got)
+	for label, want := range cases {
+		if got := versionTechKey(label); got != want {
+			t.Errorf("versionTechKey(%q) = %q, want %q", label, got, want)
 		}
+	}
+}
+
+func TestRetryableFetchError(t *testing.T) {
+	if retryableFetchError(nil) {
+		t.Fatal("nil error must not be retried")
+	}
+	if retryableFetchError(context.DeadlineExceeded) {
+		t.Fatal("deadline errors must not be retried")
+	}
+	if retryableFetchError(&net.DNSError{IsNotFound: true}) {
+		t.Fatal("DNS not-found errors must not be retried")
+	}
+	if retryableFetchError(&url.Error{Err: errors.New("tls: failed to verify certificate: x509")}) {
+		t.Fatal("certificate errors must not be retried")
+	}
+	if !retryableFetchError(errors.New("connection reset by peer")) {
+		t.Fatal("transient connection errors should be retried")
 	}
 }

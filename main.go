@@ -9,12 +9,9 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-)
 
-var (
-	retryCount     int
-	vulnOnly       bool
-	specificCVESet map[string]struct{}
+	"github.com/t-onix/snare/internal/scan"
+	"github.com/t-onix/snare/internal/ui"
 )
 
 func main() {
@@ -22,6 +19,7 @@ func main() {
 	filePath := flag.String("f", "", "File containing list of targets")
 	manualTech := flag.String("t", "", "Manual technology & version lookup (e.g. nextjs:1.2.3 or apache:2.4.49)")
 	specificCVEs := flag.String("sc", "", "Comma-separated list of specific CVEs to scan for (e.g. 'CVE-2021-41773,CVE-2014-0160')")
+	severityFilter := flag.String("sv", "", "Only show CVEs at these severities: critical, high, medium, low (comma-separated)")
 	outputPath := flag.String("o", "", "File to save results")
 	jsonOutput := flag.Bool("json", false, "Output results as structured JSON lines")
 	concurrency := flag.Int("c", 10, "Number of concurrent target workers")
@@ -74,30 +72,42 @@ func main() {
 
 	rawFilter := strings.TrimSpace(*specificCVEs)
 	if rawFilter != "" {
-		parsedSet, err := parseSpecificCVEFilter(rawFilter)
+		parsedSet, err := scan.ParseSpecificCVEFilter(rawFilter)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[-] Invalid -sc value: %v\n", err)
 			os.Exit(2)
 		}
-		specificCVESet = parsedSet
+		scan.SpecificCVEs = parsedSet
 	}
 
-	retryCount = *retries
-	vulnOnly = *voFlag || len(specificCVESet) > 0
-	setJSONMode(*jsonOutput)
+	rawSeverity := strings.TrimSpace(*severityFilter)
+	if rawSeverity != "" {
+		parsedSeverities, err := scan.ParseSeverityFilter(rawSeverity)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[-] Invalid -sv value: %v\n", err)
+			os.Exit(2)
+		}
+		scan.SeverityFilter = parsedSeverities
+	}
+
+	scan.RetryCount = *retries
+	// Only -vo hides findings without CVEs. -sc and -sv just narrow which CVEs
+	// are listed, while every detected technology is still reported.
+	scan.VulnOnly = *voFlag
+	ui.SetJSONMode(*jsonOutput)
 
 	if !*noBanner && !*jsonOutput {
-		printBanner()
+		ui.PrintBanner()
 	}
 	if *outputPath != "" {
-		if err := initOutputFile(*outputPath); err != nil {
+		if err := ui.InitOutputFile(*outputPath); err != nil {
 			fmt.Fprintf(os.Stderr, "[-] Failed to open output file: %v\n", err)
 			os.Exit(1)
 		}
-		defer closeOutputFile()
+		defer ui.CloseOutputFile()
 	}
 
-	if err := initScanner(*insecureTLS); err != nil {
+	if err := scan.InitScanner(*insecureTLS); err != nil {
 		fmt.Fprintf(os.Stderr, "[-] Failed to initialize scanner engine: %v\n", err)
 		os.Exit(1)
 	}
@@ -114,27 +124,26 @@ func main() {
 		queueSize = 100
 	}
 	targetsChan := make(chan string, queueSize)
+	tracker := &ui.ProgressTracker{}
+	var bar *ui.ProgressBar
+	if ui.ProgressEnabled(*jsonOutput, false) {
+		bar = ui.NewProgressBar(tracker)
+		ui.ScanBar = bar
+		bar.Start()
+		defer bar.StopBar()
+	}
+
 	var workers sync.WaitGroup
 	for i := 0; i < *concurrency; i++ {
 		workers.Add(1)
-		go worker(targetsChan, &workers)
-	}
-
-	tracker := &progressTracker{}
-	var bar *progressBar
-	if progressEnabled(*jsonOutput, false) {
-		scanProgress = tracker
-		bar = newProgressBar(tracker)
-		scanBar = bar
-		bar.start()
-		defer bar.stopBar()
+		go worker(targetsChan, &workers, tracker)
 	}
 
 	// A single producer streams input, so large target lists never sit in memory.
 	go func() {
 		defer close(targetsChan)
 		if bar != nil {
-			defer tracker.producerFinished()
+			defer tracker.ProducerFinished()
 		}
 		// Dedupe across -d, -f, and stdin. One producer owns the map, so it needs
 		// no lock and duplicates never take a worker slot.
@@ -183,7 +192,7 @@ func flagDefaultSuffix(f *flag.Flag) string {
 	return fmt.Sprintf(" (default %s)", f.DefValue)
 }
 
-func streamTargets(input *os.File, out chan<- string, seen map[string]struct{}, trackers ...*progressTracker) error {
+func streamTargets(input *os.File, out chan<- string, seen map[string]struct{}, trackers ...*ui.ProgressTracker) error {
 	scanner := bufio.NewScanner(input)
 	// Some generated target lists exceed the scanner's 64 KiB default line limit.
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -193,7 +202,7 @@ func streamTargets(input *os.File, out chan<- string, seen map[string]struct{}, 
 	return scanner.Err()
 }
 
-func queueUniqueTarget(raw string, out chan<- string, seen map[string]struct{}, trackers ...*progressTracker) {
+func queueUniqueTarget(raw string, out chan<- string, seen map[string]struct{}, trackers ...*ui.ProgressTracker) {
 	target := strings.TrimSpace(raw)
 	if target == "" {
 		return
@@ -205,15 +214,34 @@ func queueUniqueTarget(raw string, out chan<- string, seen map[string]struct{}, 
 	seen[key] = struct{}{}
 	for _, tracker := range trackers {
 		if tracker != nil {
-			tracker.addTarget()
+			tracker.AddTarget()
 		}
 	}
 	out <- target
 }
 
-func worker(targets <-chan string, wg *sync.WaitGroup) {
+func worker(targets <-chan string, wg *sync.WaitGroup, tracker *ui.ProgressTracker) {
 	defer wg.Done()
 	for target := range targets {
-		processTarget(target)
+		report := scan.ProcessTarget(target)
+		if len(report.Results) > 0 {
+			ui.RenderTargetCard(report.URL, report.Results)
+		} else if report.Status != "" {
+			ui.RenderStatusCard(report.URL, report.Status, report.Detail)
+		}
+		if tracker != nil {
+			tracker.Complete()
+		}
 	}
+}
+
+func processManualTech(rawInput string) {
+	res, ok := scan.ProcessManualTech(rawInput)
+	if !ok {
+		return
+	}
+	if scan.VulnOnly && len(res.CVEs) == 0 {
+		return
+	}
+	ui.RenderTargetCard(fmt.Sprintf("MANUAL LOOKUP [%s]", rawInput), []scan.TechResult{res})
 }

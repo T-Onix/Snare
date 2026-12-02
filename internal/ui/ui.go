@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"encoding/json"
@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/t-onix/snare/internal/scan"
 )
 
 // Catppuccin palette as 24-bit ANSI escapes.
@@ -26,10 +28,17 @@ const (
 	ColorFlamingo = "\x1b[38;2;242;205;205m" // PoC Highlight
 )
 
+const (
+	cardWidth      = 115
+	cardInnerWidth = cardWidth - 4
+)
+
 type TargetResult struct {
-	Target       string       `json:"target"`
-	Timestamp    string       `json:"timestamp"`
-	Technologies []TechResult `json:"technologies"`
+	Target       string            `json:"target"`
+	Timestamp    string            `json:"timestamp"`
+	Technologies []scan.TechResult `json:"technologies"`
+	Status       string            `json:"status,omitempty"`
+	Detail       string            `json:"detail,omitempty"`
 }
 
 var (
@@ -39,11 +48,11 @@ var (
 	isJSONMode  bool
 )
 
-func setJSONMode(enabled bool) {
+func SetJSONMode(enabled bool) {
 	isJSONMode = enabled
 }
 
-func initOutputFile(path string) error {
+func InitOutputFile(path string) error {
 	if path == "" {
 		return nil
 	}
@@ -59,7 +68,7 @@ func initOutputFile(path string) error {
 	return nil
 }
 
-func closeOutputFile() {
+func CloseOutputFile() {
 	if outputFile != nil {
 		outputFile.Close()
 	}
@@ -94,22 +103,21 @@ func getSeverityBadge(severity string, cvss float64) (uiBadge string, rawBadge s
 	return uiBadge, rawBadge
 }
 
-func renderTargetCard(targetURL string, results []TechResult) {
-	if scanBar != nil {
-		scanBar.pauseForCard()
-		defer scanBar.resumeAfterCard()
+func RenderTargetCard(targetURL string, results []scan.TechResult) {
+	if ScanBar != nil {
+		ScanBar.PauseForCard()
+		defer ScanBar.ResumeAfterCard()
 	}
 
 	stdoutMutex.Lock()
 	defer stdoutMutex.Unlock()
 
 	if isJSONMode {
-		renderJSONOutput(targetURL, results)
+		RenderJSONOutput(targetURL, results)
 		return
 	}
 
-	const boxWidth = 115
-	const innerWidth = boxWidth - 4
+	const innerWidth = cardInnerWidth
 
 	var uiLines []string
 	var rawLines []string
@@ -220,31 +228,35 @@ func renderTargetCard(targetURL string, results []TechResult) {
 		}
 	}
 
-	// Wrap the final composed rows, not just CVE summaries, so a long URL or
-	// provider error can never push text past the border.
+	renderCardBox(uiLines, rawLines)
+}
+
+// renderCardBox wraps the composed rows and draws the bordered card. Raw rows
+// are the plain-text mirror written to -o output.
+func renderCardBox(uiLines, rawLines []string) {
 	wrappedLines := make([]string, 0, len(uiLines))
 	for _, line := range uiLines {
 		if line == "DIVIDER" {
 			wrappedLines = append(wrappedLines, line)
 			continue
 		}
-		wrappedLines = append(wrappedLines, wrapANSI(line, innerWidth)...)
+		wrappedLines = append(wrappedLines, wrapANSI(line, cardInnerWidth)...)
 	}
 	uiLines = wrappedLines
 
 	var box strings.Builder
 	border := ColorMauve
 
-	box.WriteString(border + "╭" + strings.Repeat("─", boxWidth-2) + "╮" + ColorReset + "\n")
+	box.WriteString(border + "╭" + strings.Repeat("─", cardWidth-2) + "╮" + ColorReset + "\n")
 
 	for _, line := range uiLines {
 		if line == "DIVIDER" {
-			box.WriteString(border + "├" + strings.Repeat("─", boxWidth-2) + "┤" + ColorReset + "\n")
+			box.WriteString(border + "├" + strings.Repeat("─", cardWidth-2) + "┤" + ColorReset + "\n")
 			continue
 		}
 
 		visLen := visibleLength(line)
-		padding := boxWidth - 4 - visLen
+		padding := cardWidth - 4 - visLen
 		if padding < 0 {
 			padding = 0
 		}
@@ -252,7 +264,7 @@ func renderTargetCard(targetURL string, results []TechResult) {
 		box.WriteString(fmt.Sprintf("%s│%s %s%s %s│%s\n", border, ColorReset, line, strings.Repeat(" ", padding), border, ColorReset))
 	}
 
-	box.WriteString(border + "╰" + strings.Repeat("─", boxWidth-2) + "╯" + ColorReset + "\n")
+	box.WriteString(border + "╰" + strings.Repeat("─", cardWidth-2) + "╯" + ColorReset + "\n")
 
 	fmt.Print(box.String())
 
@@ -262,23 +274,67 @@ func renderTargetCard(targetURL string, results []TechResult) {
 	}
 }
 
+// RenderStatusCard reports why a target produced no findings instead of
+// dropping it from the output.
+func RenderStatusCard(targetURL, status, detail string) {
+	if ScanBar != nil {
+		ScanBar.PauseForCard()
+		defer ScanBar.ResumeAfterCard()
+	}
+
+	stdoutMutex.Lock()
+	defer stdoutMutex.Unlock()
+
+	if isJSONMode {
+		renderJSONRecord(TargetResult{
+			Target:    targetURL,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			Status:    status,
+			Detail:    detail,
+		})
+		return
+	}
+
+	label := "[NO TECHNOLOGIES DETECTED]"
+	switch status {
+	case "unreachable":
+		label = "[UNREACHABLE]"
+	case "read_error":
+		label = "[RESPONSE READ ERROR]"
+	}
+	uiLines := []string{
+		fmt.Sprintf("%sTARGET:%s %s%s%s", ColorMauve+ColorBold, ColorReset, ColorBlue, targetURL, ColorReset),
+		"DIVIDER",
+		fmt.Sprintf("  └─ %s%s%s %s", ColorPeach+ColorBold, label, ColorReset, detail),
+	}
+	rawLines := []string{
+		fmt.Sprintf("TARGET: %s", targetURL),
+		fmt.Sprintf("  * %s %s", label, detail),
+	}
+	renderCardBox(uiLines, rawLines)
+}
+
 func compactDiagnostic(value string) string {
 	value = strings.ReplaceAll(value, "\r", " ")
 	value = strings.ReplaceAll(value, "\n", " ")
 	return strings.Join(strings.Fields(value), " ")
 }
 
-func renderJSONOutput(targetURL string, results []TechResult) {
+func RenderJSONOutput(targetURL string, results []scan.TechResult) {
 	if results == nil {
-		results = []TechResult{}
+		results = []scan.TechResult{}
 	}
-
-	record := TargetResult{
+	renderJSONRecord(TargetResult{
 		Target:       targetURL,
 		Timestamp:    time.Now().UTC().Format(time.RFC3339),
 		Technologies: results,
-	}
+	})
+}
 
+func renderJSONRecord(record TargetResult) {
+	if record.Technologies == nil {
+		record.Technologies = []scan.TechResult{}
+	}
 	jsonData, err := json.Marshal(record)
 	if err != nil {
 		return

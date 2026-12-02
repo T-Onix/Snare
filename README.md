@@ -48,6 +48,9 @@
 - Zero-Overhead Surgical CVE Filtering (-sc)
       Pre-loads specific CVE definitions at startup (e.g., -sc 'CVE-2021-41773,CVE-2014-0160') and evaluates detected technologies purely in memory with zero per-host API latency
 
+- Severity Filtering (-sv)
+      Restricts reported CVEs to one or more severity levels (critical, high, medium, low), e.g. -sv critical or -sv 'high,medium', while every detected technology is still listed unless -vo is used
+
 - Multi-Source CVE Intelligence & PoC Detection
     Correlates versions against CIRCL Vulnerability-Lookup, Google OSV, and NIST NVD with local disk caching and rate-limit guards
     Automatically flags CVEs with known public exploits ([🔥 PoC AVAILABLE]) across Exploit-DB, PacketStorm, Metasploit, and GitHub
@@ -69,6 +72,16 @@ git clone https://github.com/t-onix/snare.git
 cd snare
 go mod tidy
 go install .
+```
+
+### Project Structure
+
+```text
+snare/
+├── main.go              # CLI entry point, flags, and scan orchestration
+└── internal/
+    ├── scan/            # Technology fingerprinting and CVE lookup engine
+    └── ui/              # Terminal rendering, progress bar, banner, and terminal width
 ```
 
 ### Usage
@@ -98,6 +111,8 @@ Flags:
     	Number of retries for failed target requests (default 2)
   -sc string
     	Comma-separated list of specific CVEs to scan for (e.g. 'CVE-2021-41773,CVE-2014-0160')
+  -sv string
+    	Only show CVEs at these severities: critical, high, medium, low (comma-separated)
   -t string
     	Manual technology & version lookup (e.g. nextjs:1.2.3 or apache:2.4.49)
   -update
@@ -132,6 +147,13 @@ subfinder -d target.com -silent | httprobe | snare -c 30 -o results
 
 ```bash
 snare -t "nextjs:1.2.3,apache:2.4.49,openssl:1.0.1f"
+```
+
+- Severity Filtering
+
+```bash
+snare -d example.com -sv critical
+snare -d example.com -sv critical,high -vo
 ```
 
 - JSON Output Format
