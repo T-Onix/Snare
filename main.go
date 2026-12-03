@@ -30,17 +30,46 @@ func main() {
 	noBanner := flag.Bool("no-banner", false, "Disable startup ASCII banner")
 	updateCmd := flag.Bool("update", false, "Update SNARE to the latest version via go install")
 
+	help := ui.Help{
+		Title:   "SNARE",
+		Tagline: "Web Technology Fingerprinting & CVE Discovery Engine",
+		Usage:   "snare [OPTIONS]",
+		InputNote: "At least one input is required: -d URL, -f FILE, " +
+			"or targets piped on stdin",
+		Options: []ui.HelpOption{
+			{Flag: "-d", Meta: "TEXT", Description: "Single target domain or URL"},
+			{Flag: "-f", Meta: "PATH", Description: "Read targets from a file, one per line"},
+			{Flag: "-t", Meta: "SPEC", Description: "Manual technology lookup, e.g. nextjs:1.2.3 or apache:2.4.49"},
+			{Flag: "-sc", Meta: "CVEs", Description: "Scan only for a comma-separated CVE list"},
+			{Flag: "-sv", Meta: "LEVELS", Description: "Show only critical, high, medium, or low CVEs"},
+			{Flag: "-vo", Description: "Only show targets with version-matched CVEs"},
+			{Flag: "-o", Meta: "PATH", Description: "Write plain-text results to a file"},
+			{Flag: "-json", Description: "Emit structured JSON lines"},
+			{Flag: "-c", Meta: "N", Description: "Concurrent target workers", Default: "10"},
+			{Flag: "-rt", Meta: "N", Description: "Retries for failed target requests", Default: "2"},
+			{Flag: "-k", Description: "Skip TLS certificate verification"},
+			{Flag: "-no-banner", Description: "Disable the startup ASCII banner"},
+			{Flag: "-update", Description: "Update SNARE to the latest version via go install"},
+			{Flag: "-h, --help", Description: "Show this message and exit"},
+		},
+		Footer: []string{
+			"* required  ·  snare -d example.com  ·  snare -f hosts -c 25",
+			"Examples: snare -t apache:2.4.49  ·  subfinder -d example.com | snare -o results",
+		},
+	}
+
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "SNARE - Web Technology Fingerprinting & CVE Discovery Engine\n")
-		fmt.Fprintf(os.Stderr, "\nUsage:\n  snare [flags]\n\nFlags:\n")
-		flag.VisitAll(func(f *flag.Flag) {
-			name, usage := flag.UnquoteUsage(f)
-			line := "  -" + f.Name
-			if name != "" {
-				line += " " + name
-			}
-			fmt.Fprintf(os.Stderr, "%s\n    \t%s%s\n", line, usage, flagDefaultSuffix(f))
-		})
+		ui.PrintHelp(os.Stderr, help)
+	}
+	// Explicit help belongs on stdout; flag.Usage keeps parse errors on stderr.
+	for _, arg := range os.Args[1:] {
+		if arg == "--" {
+			break
+		}
+		if arg == "-h" || arg == "-help" || arg == "--help" {
+			ui.PrintHelp(os.Stdout, help)
+			return
+		}
 	}
 	flag.Parse()
 
@@ -178,18 +207,6 @@ func main() {
 	}()
 
 	workers.Wait()
-}
-
-func flagDefaultSuffix(f *flag.Flag) string {
-	if f.DefValue == "" || f.DefValue == "false" || f.DefValue == "0" {
-		return ""
-	}
-	if getter, ok := f.Value.(flag.Getter); ok {
-		if _, isString := getter.Get().(string); isString {
-			return fmt.Sprintf(" (default %q)", f.DefValue)
-		}
-	}
-	return fmt.Sprintf(" (default %s)", f.DefValue)
 }
 
 func streamTargets(input *os.File, out chan<- string, seen map[string]struct{}, trackers ...*ui.ProgressTracker) error {

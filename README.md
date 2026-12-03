@@ -87,38 +87,30 @@ snare/
 ### Usage
 
 ```
-SNARE - Web Technology Fingerprinting & CVE Discovery Engine
+  SNARE Web Technology Fingerprinting & CVE Discovery Engine
+  Usage: snare [OPTIONS]
 
-Usage:
-  snare [flags]
+╭─ Options ────────────────────────────────────────────────────────────────────╮
+│ * At least one input is required: -d URL, -f FILE, or targets piped on stdin │
+├──────────────────────────────────────────────────────────────────────────────┤
+│   -d TEXT      Single target domain or URL                                   │
+│   -f PATH      Read targets from a file, one per line                        │
+│   -t SPEC      Manual technology lookup, e.g. nextjs:1.2.3 or apache:2.4.49  │
+│   -sc CVEs     Scan only for a comma-separated CVE list                      │
+│   -sv LEVELS   Show only critical, high, medium, or low CVEs                 │
+│   -vo          Only show targets with version-matched CVEs                   │
+│   -o PATH      Write plain-text results to a file                            │
+│   -json        Emit structured JSON lines                                    │
+│   -c N         Concurrent target workers (default: 10)                       │
+│   -rt N        Retries for failed target requests (default: 2)               │
+│   -k           Skip TLS certificate verification                             │
+│   -no-banner   Disable the startup ASCII banner                              │
+│   -update      Update SNARE to the latest version via go install             │
+│   -h, --help   Show this message and exit                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
 
-Flags:
-  -c int
-    	Number of concurrent target workers (default 10)
-  -d string
-    	Single target domain or URL
-  -f string
-    	File containing list of targets
-  -json
-    	Output results as structured JSON lines
-  -k
-    	Skip TLS certificate verification (use only when required)
-  -no-banner
-    	Disable startup ASCII banner
-  -o string
-    	File to save results
-  -rt int
-    	Number of retries for failed target requests (default 2)
-  -sc string
-    	Comma-separated list of specific CVEs to scan for (e.g. 'CVE-2021-41773,CVE-2014-0160')
-  -sv string
-    	Only show CVEs at these severities: critical, high, medium, low (comma-separated)
-  -t string
-    	Manual technology & version lookup (e.g. nextjs:1.2.3 or apache:2.4.49)
-  -update
-    	Update SNARE to the latest version via go install
-  -vo
-    	Only display targets with version-matched CVEs
+  * required  ·  snare -d example.com  ·  snare -f hosts -c 25
+  Examples: snare -t apache:2.4.49  ·  subfinder -d example.com | snare -o results
 ```
 
 ### Examples
